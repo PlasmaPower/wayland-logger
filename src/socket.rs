@@ -9,6 +9,7 @@ use std::{
         fd::{AsRawFd, RawFd},
         unix::net::UnixStream,
     },
+    sync::Arc,
 };
 
 #[derive(Debug, PartialEq, Eq)]
@@ -22,7 +23,11 @@ impl Drop for FdCloseOnDrop {
     }
 }
 
-pub fn send_message(sock: &mut UnixStream, message: &[u8], fds: Vec<FdCloseOnDrop>) -> Result<()> {
+pub fn send_message(
+    sock: &mut UnixStream,
+    message: &[u8],
+    fds: &[Arc<FdCloseOnDrop>],
+) -> Result<()> {
     // Prepare the main message header
     let mut iov = iovec {
         iov_base: message.as_ptr() as *mut c_void,
@@ -74,7 +79,7 @@ const MAX_MSG_LEN: usize = 4096;
 pub fn receive_message(
     sock: &mut UnixStream,
     message_out: &mut Vec<u8>,
-) -> Result<Vec<FdCloseOnDrop>> {
+) -> Result<Vec<Arc<FdCloseOnDrop>>> {
     // Allocate buffer for message data
     message_out.clear();
     message_out.reserve(MAX_MSG_LEN);
@@ -121,7 +126,7 @@ pub fn receive_message(
                 let num_fds = data_len / std::mem::size_of::<RawFd>();
 
                 for i in 0..num_fds {
-                    fds.push(FdCloseOnDrop(*data_ptr.add(i)));
+                    fds.push(Arc::new(FdCloseOnDrop(*data_ptr.add(i))));
                 }
             }
             cmsg = CMSG_NXTHDR(&msg, cmsg);

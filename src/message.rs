@@ -1,5 +1,4 @@
 use eyre::{bail, Error};
-use std::io::Write;
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy, Hash)]
 pub struct WaylandHeader {
@@ -36,15 +35,15 @@ impl Into<[u8; WaylandHeader::SIZE]> for WaylandHeader {
 }
 
 #[derive(Debug, PartialEq, Eq, Clone)]
-pub struct WaylandMessage {
+pub struct WaylandMessage<'a> {
     pub header: WaylandHeader,
-    pub arguments: Vec<u8>,
+    pub arguments: &'a [u8],
 }
 
-impl TryFrom<&[u8]> for WaylandMessage {
+impl<'a> TryFrom<&'a [u8]> for WaylandMessage<'a> {
     type Error = Error;
 
-    fn try_from(data: &[u8]) -> std::result::Result<Self, Self::Error> {
+    fn try_from(data: &'a [u8]) -> std::result::Result<Self, Self::Error> {
         if data.len() < WaylandHeader::SIZE {
             bail!(
                 "wayland message length {} is less than header length {}",
@@ -71,7 +70,7 @@ impl TryFrom<&[u8]> for WaylandMessage {
         }
         Ok(WaylandMessage {
             header,
-            arguments: data[WaylandHeader::SIZE..header.message_length.into()].to_vec(),
+            arguments: &data[WaylandHeader::SIZE..header.message_length.into()],
         })
     }
 }
