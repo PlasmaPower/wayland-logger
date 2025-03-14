@@ -70,7 +70,7 @@ fn parse_string(data: &mut &[u8]) -> Result<String> {
     if s.ends_with('\0') {
         s.pop();
     } else {
-        warn!("string is not null terminated");
+        warn!("String is not null terminated");
     }
     Ok(s)
 }
@@ -97,7 +97,7 @@ fn handle_child_to_parent(
             let message = WaylandMessage::try_from(remaining_messages)?;
             remaining_messages = &remaining_messages[message.header.message_length.into()..];
             debug!(
-                "request object {} opcode {}",
+                "Request object {} opcode {}",
                 message.header.object_id, message.header.opcode,
             );
             let obj = state.objects.get_mut(&message.header.object_id);
@@ -191,7 +191,7 @@ fn handle_child_to_parent(
                     // attach
                     let buf_id = parse_u32(&mut data)?;
                     state.objects.entry(buf_id).or_insert(Object::Buffer);
-                    info!("buffer {} attach", buf_id);
+                    info!("Buffer {} attach", buf_id);
                 }
                 (
                     Some(Object::Surface {
@@ -201,19 +201,19 @@ fn handle_child_to_parent(
                     6,
                 ) => {
                     // commit
-                    info!("buffer commit");
+                    info!("Buffer commit");
                     *acquire_point = None;
                     *release_point = None;
                 }
                 (Some(Object::Buffer), 0) => {
                     // destroy
-                    info!("buffer {} destroyed", message.header.object_id);
+                    info!("Buffer {} destroyed", message.header.object_id);
                 }
                 _ => {}
             }
         }
         if !remaining_fds.is_empty() {
-            warn!("not all file descriptors accounted for");
+            warn!("Not all file descriptors accounted for");
         }
         socket::send_message(&mut parent_conn, &message_buf, &fds)?;
     }
@@ -236,7 +236,7 @@ fn handle_parent_to_child(
             let message = WaylandMessage::try_from(remaining_messages)?;
             remaining_messages = &remaining_messages[message.header.message_length.into()..];
             debug!(
-                "event object {} opcode {}",
+                "Event object {} opcode {}",
                 message.header.object_id, message.header.opcode,
             );
             let obj = state.objects.get_mut(&message.header.object_id);
@@ -249,7 +249,7 @@ fn handle_parent_to_child(
                 }
                 (Some(Object::Buffer), 0) => {
                     // release
-                    info!("buffer {} released", message.header.object_id);
+                    info!("Buffer {} released", message.header.object_id);
                 }
                 _ => {}
             }
