@@ -86,126 +86,134 @@ fn handle_child_to_parent(
         if message_buf.is_empty() {
             return Ok(());
         }
-        // TODO: there might be more than one message in message_buf
-        // How do we deal with fds from unknown request types?
-        // It's hard to tell which fds belong to the requests we care about (namely, creating a timeline)
-        // Maybe we can just hope it lines up? Or try to get the type of the fd somehow?
-        let message = WaylandMessage::try_from(message_buf.as_slice())?;
-        debug!(
-            "request object {} opcode {}",
-            message.header.object_id, message.header.opcode,
-        );
         let mut state = state.lock();
-        let obj = state.objects.get_mut(&message.header.object_id);
-        let mut data = message.arguments;
-        match (obj, message.header.opcode) {
-            (Some(Object::Display), 1) => {
-                // get_registry
-                let new_id = parse_u32(&mut data)?;
-                dbg!(new_id);
-                state.objects.insert(new_id, Object::Registry);
-            }
-            (Some(Object::Registry), 0) => {
-                // bind
-                let _name = parse_u32(&mut data)?;
-                let iface_str = parse_string(&mut data)?;
-                let _iface_version = parse_u32(&mut data)?;
-                let new_id = parse_u32(&mut data)?;
-                dbg!(&iface_str);
-                dbg!(new_id);
-                let known_iface = match iface_str.as_str() {
-                    "wl_compositor" => Some(Object::Compositor),
-                    "wp_linux_drm_syncobj_manager_v1" => Some(Object::LinuxDrmSyncobjManager),
-                    _ => None,
-                };
-                if let Some(known_iface) = known_iface {
-                    state.objects.insert(new_id, known_iface);
+        let mut remaining_messages = message_buf.as_slice();
+        let mut remaining_fds = fds.as_slice();
+        while !remaining_messages.is_empty() {
+            // TODO: there might be more than one message in message_buf
+            // How do we deal with fds from unknown request types?
+            // It's hard to tell which fds belong to the requests we care about (namely, creating a timeline)
+            // Maybe we can just hope it lines up? Or try to get the type of the fd somehow?
+            let message = WaylandMessage::try_from(remaining_messages)?;
+            remaining_messages = &remaining_messages[message.header.message_length.into()..];
+            debug!(
+                "request object {} opcode {}",
+                message.header.object_id, message.header.opcode,
+            );
+            let obj = state.objects.get_mut(&message.header.object_id);
+            let mut data = message.arguments;
+            match (obj, message.header.opcode) {
+                (Some(Object::Display), 1) => {
+                    // get_registry
+                    let new_id = parse_u32(&mut data)?;
+                    state.objects.insert(new_id, Object::Registry);
                 }
-            }
-            (Some(Object::Compositor), 0) => {
-                // create_surface
-                let new_id = parse_u32(&mut data)?;
-                state.objects.insert(
-                    new_id,
-                    Object::Surface {
+                (Some(Object::Registry), 0) => {
+                    // bind
+                    let _name = parse_u32(&mut data)?;
+                    let iface_str = parse_string(&mut data)?;
+                    let _iface_version = parse_u32(&mut data)?;
+                    let new_id = parse_u32(&mut data)?;
+                    let known_iface = match iface_str.as_str() {
+                        "wl_compositor" => Some(Object::Compositor),
+                        "wp_linux_drm_syncobj_manager_v1" => Some(Object::LinuxDrmSyncobjManager),
+                        _ => None,
+                    };
+                    if let Some(known_iface) = known_iface {
+                        state.objects.insert(new_id, known_iface);
+                    }
+                }
+                (Some(Object::Compositor), 0) => {
+                    // create_surface
+                    let new_id = parse_u32(&mut data)?;
+                    state.objects.insert(
+                        new_id,
+                        Object::Surface {
+                            acquire_point: None,
+                            release_point: None,
+                        },
+                    );
+                }
+                (Some(Object::LinuxDrmSyncobjManager), 1) => {
+                    // get_surface
+                    let new_id = parse_u32(&mut data)?;
+                    let surface_id = parse_u32(&mut data)?;
+                    state.objects.entry(surface_id).or_insert(Object::Surface {
                         acquire_point: None,
                         release_point: None,
-                    },
-                );
-            }
-            (Some(Object::LinuxDrmSyncobjManager), 1) => {
-                // get_surface
-                let new_id = parse_u32(&mut data)?;
-                let surface_id = parse_u32(&mut data)?;
-                state.objects.entry(surface_id).or_insert(Object::Surface {
-                    acquire_point: None,
-                    release_point: None,
-                });
-                state
-                    .objects
-                    .insert(new_id, Object::LinuxDrmSyncobjSurface { surface_id });
-            }
-            (Some(Object::LinuxDrmSyncobjManager), 2) => {
-                // import_timeline
-                let new_id = parse_u32(&mut data)?;
-                let Some(fd) = fds.first().cloned() else {
-                    bail!("no fd supplied for wp_linux_drm_syncobj_manager_v1::import_timeline");
-                };
-                state
-                    .objects
-                    .insert(new_id, Object::LinuxDrmSyncobjTimeline { fd });
-            }
-            (Some(Object::LinuxDrmSyncobjSurface { surface_id }), 1 | 2) => {
-                // set_acquire_point or set_release_point
-                let surface_id = *surface_id;
-                let timeline_id = parse_u32(&mut data)?;
-                let Some(Object::LinuxDrmSyncobjTimeline { fd: timeline_fd }) =
-                    state.objects.get_mut(&timeline_id)
-                else {
-                    bail!("missing timeline with id {timeline_id}");
-                };
-                let point_hi = parse_u32(&mut data)?;
-                let point_lo = parse_u32(&mut data)?;
-                let point = TimelineAndPoint {
-                    timeline_fd: timeline_fd.clone(),
-                    point: point_lo as u64 | ((point_hi as u64) << 32),
-                };
-                let Some(Object::Surface {
-                    acquire_point,
-                    release_point,
-                }) = state.objects.get_mut(&surface_id)
-                else {
-                    bail!("missing surface with id {surface_id}");
-                };
-                if message.header.opcode == 1 {
-                    *acquire_point = Some(point);
-                } else {
-                    *release_point = Some(point);
+                    });
+                    state
+                        .objects
+                        .insert(new_id, Object::LinuxDrmSyncobjSurface { surface_id });
                 }
+                (Some(Object::LinuxDrmSyncobjManager), 2) => {
+                    // import_timeline
+                    let new_id = parse_u32(&mut data)?;
+                    let Some(fd) = remaining_fds.first().cloned() else {
+                        bail!(
+                            "no fd supplied for wp_linux_drm_syncobj_manager_v1::import_timeline",
+                        );
+                    };
+                    remaining_fds = &remaining_fds[1..];
+                    state
+                        .objects
+                        .insert(new_id, Object::LinuxDrmSyncobjTimeline { fd });
+                }
+                (Some(Object::LinuxDrmSyncobjSurface { surface_id }), 1 | 2) => {
+                    // set_acquire_point or set_release_point
+                    let surface_id = *surface_id;
+                    let timeline_id = parse_u32(&mut data)?;
+                    let Some(Object::LinuxDrmSyncobjTimeline { fd: timeline_fd }) =
+                        state.objects.get_mut(&timeline_id)
+                    else {
+                        bail!("missing timeline with id {timeline_id}");
+                    };
+                    let point_hi = parse_u32(&mut data)?;
+                    let point_lo = parse_u32(&mut data)?;
+                    let point = TimelineAndPoint {
+                        timeline_fd: timeline_fd.clone(),
+                        point: point_lo as u64 | ((point_hi as u64) << 32),
+                    };
+                    let Some(Object::Surface {
+                        acquire_point,
+                        release_point,
+                    }) = state.objects.get_mut(&surface_id)
+                    else {
+                        bail!("missing surface with id {surface_id}");
+                    };
+                    if message.header.opcode == 1 {
+                        *acquire_point = Some(point);
+                    } else {
+                        *release_point = Some(point);
+                    }
+                }
+                (Some(Object::Surface { .. }), 1) => {
+                    // attach
+                    let buf_id = parse_u32(&mut data)?;
+                    state.objects.entry(buf_id).or_insert(Object::Buffer);
+                    info!("buffer {} attach", buf_id);
+                }
+                (
+                    Some(Object::Surface {
+                        acquire_point,
+                        release_point,
+                    }),
+                    6,
+                ) => {
+                    // commit
+                    info!("buffer commit");
+                    *acquire_point = None;
+                    *release_point = None;
+                }
+                (Some(Object::Buffer), 0) => {
+                    // destroy
+                    info!("buffer {} destroyed", message.header.object_id);
+                }
+                _ => {}
             }
-            (Some(Object::Surface { .. }), 1) => {
-                // attach
-                let buf_id = parse_u32(&mut data)?;
-                state.objects.entry(buf_id).or_insert(Object::Buffer);
-                info!("buffer {} attach", buf_id);
-            }
-            (
-                Some(Object::Surface {
-                    acquire_point,
-                    release_point,
-                }),
-                6,
-            ) => {
-                // commit
-                info!("buffer commit");
-                *acquire_point = None;
-                *release_point = None;
-            }
-            (Some(Object::Buffer), 0) => {
-                // destroy
-                info!("buffer {} destroyed", message.header.object_id);
-            }
-            _ => {}
+        }
+        if !remaining_fds.is_empty() {
+            warn!("not all file descriptors accounted for");
         }
         socket::send_message(&mut parent_conn, &message_buf, &fds)?;
     }
@@ -222,25 +230,29 @@ fn handle_parent_to_child(
         if message_buf.is_empty() {
             return Ok(());
         }
-        let message = WaylandMessage::try_from(message_buf.as_slice())?;
-        debug!(
-            "event object {} opcode {}",
-            message.header.object_id, message.header.opcode,
-        );
         let mut state = state.lock();
-        let obj = state.objects.get_mut(&message.header.object_id);
-        let mut data = message.arguments;
-        match (obj, message.header.opcode) {
-            (Some(Object::Display), 1) => {
-                // delete_id
-                let id = parse_u32(&mut data)?;
-                state.objects.remove(&id);
+        let mut remaining_messages = message_buf.as_slice();
+        while !remaining_messages.is_empty() {
+            let message = WaylandMessage::try_from(remaining_messages)?;
+            remaining_messages = &remaining_messages[message.header.message_length.into()..];
+            debug!(
+                "event object {} opcode {}",
+                message.header.object_id, message.header.opcode,
+            );
+            let obj = state.objects.get_mut(&message.header.object_id);
+            let mut data = message.arguments;
+            match (obj, message.header.opcode) {
+                (Some(Object::Display), 1) => {
+                    // delete_id
+                    let id = parse_u32(&mut data)?;
+                    state.objects.remove(&id);
+                }
+                (Some(Object::Buffer), 0) => {
+                    // release
+                    info!("buffer {} released", message.header.object_id);
+                }
+                _ => {}
             }
-            (Some(Object::Buffer), 0) => {
-                // release
-                info!("buffer {} released", message.header.object_id);
-            }
-            _ => {}
         }
         socket::send_message(&mut child_conn, &message_buf, &fds)?;
     }
