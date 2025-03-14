@@ -1,3 +1,4 @@
+mod eventfd;
 mod message;
 mod socket;
 
@@ -6,20 +7,22 @@ use eyre::{bail, ensure, Context, Result};
 use fnv::FnvHashMap;
 use log::{debug, info, warn};
 use parking_lot::Mutex;
-use socket::FdCloseOnDrop;
 use std::{
-    os::unix::net::{UnixListener, UnixStream},
+    os::{
+        fd::OwnedFd,
+        unix::net::{UnixListener, UnixStream},
+    },
     path::PathBuf,
     sync::Arc,
 };
 
-#[derive(Debug, PartialEq, Eq, Clone)]
+#[derive(Debug, Clone)]
 struct TimelineAndPoint {
-    timeline_fd: Arc<FdCloseOnDrop>,
+    timeline_fd: Arc<OwnedFd>,
     point: u64,
 }
 
-#[derive(Debug, PartialEq, Eq, Clone)]
+#[derive(Debug, Clone)]
 enum Object {
     // Core
     Display,
@@ -36,7 +39,7 @@ enum Object {
     },
     Buffer,
     LinuxDrmSyncobjTimeline {
-        fd: Arc<FdCloseOnDrop>,
+        fd: Arc<OwnedFd>,
     },
     LinuxDrmSyncobjSurface {
         surface_id: u32,
