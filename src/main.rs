@@ -4,7 +4,7 @@ mod socket;
 use crate::message::WaylandMessage;
 use eyre::{bail, ensure, Context, Result};
 use fnv::FnvHashMap;
-use log::{info, trace, warn};
+use log::{debug, info, trace, warn};
 use socket::UnixStreamPlus;
 use std::{os::fd::OwnedFd, path::PathBuf, sync::Arc};
 use tokio::{
@@ -27,6 +27,7 @@ enum Object {
     // Globals
     Compositor,
     LinuxDrmSyncobjManager,
+    LinuxDmabuf,
 
     // Instances
     Surface {
@@ -40,6 +41,7 @@ enum Object {
     LinuxDrmSyncobjSurface {
         surface_id: u32,
     },
+    LinuxBufferParams,
 }
 
 struct ConnectionState {
@@ -102,6 +104,7 @@ impl ConnectionState {
                 let known_iface = match iface_str.as_str() {
                     "wl_compositor" => Some(Object::Compositor),
                     "wp_linux_drm_syncobj_manager_v1" => Some(Object::LinuxDrmSyncobjManager),
+                    "zwp_linux_dmabuf_v1" => Some(Object::LinuxDmabuf),
                     _ => None,
                 };
                 if let Some(known_iface) = known_iface {
@@ -189,6 +192,15 @@ impl ConnectionState {
             (Some(Object::Buffer), 0) => {
                 // destroy
                 info!("Buffer {} destroyed", message.header.object_id);
+            }
+            (Some(Object::LinuxDmabuf), 1) => {
+                // create_params
+                let new_id = parse_u32(&mut data)?;
+                self.objects.insert(new_id, Object::LinuxBufferParams);
+            }
+            (Some(Object::LinuxBufferParams), 1) => {
+                // add
+                *remaining_fds = &remaining_fds[1..];
             }
             _ => {}
         }
