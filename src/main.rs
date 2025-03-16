@@ -314,7 +314,7 @@ async fn handle_client(
                 })
                 .unwrap_or(true)
             {
-                warn!("Failed to forward Wayland requests: {err}");
+                warn!("Failed to forward Wayland requests: {err:#}");
             }
         }
     }
