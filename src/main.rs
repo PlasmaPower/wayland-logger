@@ -304,9 +304,12 @@ async fn handle_client(
             let io_err = err.downcast_ref::<std::io::Error>();
             if io_err
                 .map(|e| {
+                    use std::io::ErrorKind;
                     !matches!(
                         e.kind(),
-                        std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset,
+                        ErrorKind::UnexpectedEof
+                            | ErrorKind::ConnectionReset
+                            | ErrorKind::BrokenPipe,
                     )
                 })
                 .unwrap_or(true)
@@ -351,16 +354,18 @@ async fn main() -> Result<()> {
     );
 
     tokio::spawn(async move {
-        let child_conn = child_display
-            .as_file()
-            .accept()
-            .await
-            .expect("failed to accept incoming Wayland connection")
-            .0;
-        let parent_conn = UnixStream::connect(&parent_display)
-            .await
-            .expect("failed to connect to Wayland display");
-        tokio::spawn(handle_client(drm_handle, child_conn, parent_conn));
+        loop {
+            let child_conn = child_display
+                .as_file()
+                .accept()
+                .await
+                .expect("failed to accept incoming Wayland connection")
+                .0;
+            let parent_conn = UnixStream::connect(&parent_display)
+                .await
+                .expect("failed to connect to Wayland display");
+            tokio::spawn(handle_client(drm_handle.clone(), child_conn, parent_conn));
+        }
     });
 
     let mut args = std::env::args();
