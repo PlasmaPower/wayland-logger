@@ -34,7 +34,7 @@ impl Into<[u8; WaylandHeader::SIZE]> for WaylandHeader {
     }
 }
 
-#[derive(Debug, PartialEq, Eq, Clone)]
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub struct WaylandMessage<'a> {
     pub header: WaylandHeader,
     pub arguments: &'a [u8],
