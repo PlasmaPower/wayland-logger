@@ -1,22 +1,18 @@
+mod drm;
 mod message;
 mod socket;
 
 use crate::message::WaylandMessage;
+use drm::{DrmHandle, TimelineAndPoint};
 use eyre::{bail, ensure, Context, Result};
 use fnv::FnvHashMap;
-use log::{debug, info, trace, warn};
+use log::{info, trace, warn};
 use socket::UnixStreamPlus;
 use std::{os::fd::OwnedFd, path::PathBuf, sync::Arc};
 use tokio::{
     net::{UnixListener, UnixStream},
     select,
 };
-
-#[derive(Debug, Clone)]
-struct TimelineAndPoint {
-    timeline_fd: Arc<OwnedFd>,
-    point: u64,
-}
 
 #[derive(Debug, Clone)]
 enum Object {
@@ -45,14 +41,18 @@ enum Object {
 }
 
 struct ConnectionState {
+    drm_handle: Arc<DrmHandle>,
     objects: FnvHashMap<u32, Object>,
 }
 
-impl Default for ConnectionState {
-    fn default() -> Self {
+impl ConnectionState {
+    fn new(drm_handle: Arc<DrmHandle>) -> Self {
         let mut objects = FnvHashMap::default();
         objects.insert(1, Object::Display);
-        Self { objects }
+        Self {
+            drm_handle,
+            objects,
+        }
     }
 }
 
@@ -185,9 +185,31 @@ impl ConnectionState {
                 6,
             ) => {
                 // commit
-                info!("Buffer commit");
-                *acquire_point = None;
-                *release_point = None;
+                let acquire_point = acquire_point.take();
+                let release_point = release_point.take();
+                info!("Buffer commit with acquire point {acquire_point:?} and release point {release_point:?}");
+                if let Some(acquire_point) = acquire_point {
+                    let drm_handle = self.drm_handle.clone();
+                    tokio::spawn(async move {
+                        match drm_handle.wait_on_point(acquire_point.clone()).await {
+                            Ok(()) => info!("Acquire point {acquire_point:?} signaled"),
+                            Err(err) => {
+                                warn!("Failed to wait on acquire point {acquire_point:?}: {err}")
+                            }
+                        }
+                    });
+                }
+                if let Some(release_point) = release_point {
+                    let drm_handle = self.drm_handle.clone();
+                    tokio::spawn(async move {
+                        match drm_handle.wait_on_point(release_point.clone()).await {
+                            Ok(()) => info!("Release point {release_point:?} signaled"),
+                            Err(err) => {
+                                warn!("Failed to wait on release point {release_point:?}: {err}")
+                            }
+                        }
+                    });
+                }
             }
             (Some(Object::Buffer), 0) => {
                 // destroy
@@ -231,12 +253,16 @@ impl ConnectionState {
     }
 }
 
-async fn handle_client_impl(child_conn: UnixStream, parent_conn: UnixStream) -> Result<()> {
+async fn handle_client_impl(
+    drm_handle: Arc<DrmHandle>,
+    child_conn: UnixStream,
+    parent_conn: UnixStream,
+) -> Result<()> {
     let mut client_conn = UnixStreamPlus::new(child_conn);
     let mut parent_conn = UnixStreamPlus::new(parent_conn);
     let mut client_message_buf = Vec::new();
     let mut parent_message_buf = Vec::new();
-    let mut state = ConnectionState::default();
+    let mut state = ConnectionState::new(drm_handle);
     loop {
         select! {
             res = client_conn.receive_message(&mut client_message_buf) => {
@@ -267,8 +293,12 @@ async fn handle_client_impl(child_conn: UnixStream, parent_conn: UnixStream) -> 
     }
 }
 
-async fn handle_client(child_conn: UnixStream, parent_conn: UnixStream) {
-    match handle_client_impl(child_conn, parent_conn).await {
+async fn handle_client(
+    drm_handle: Arc<DrmHandle>,
+    child_conn: UnixStream,
+    parent_conn: UnixStream,
+) {
+    match handle_client_impl(drm_handle, child_conn, parent_conn).await {
         Ok(()) => {}
         Err(err) => {
             let io_err = err.downcast_ref::<std::io::Error>();
@@ -315,6 +345,11 @@ async fn main() -> Result<()> {
 
     let child_display_path = child_display.path().to_path_buf();
 
+    let drm_path = std::env::var("DRM_PATH").unwrap_or_else(|_| "/dev/dri/card0".into());
+    let drm_handle = Arc::new(
+        DrmHandle::new(drm_path).wrap_err("failed to open DRM device (set with DRM_PATH env)")?,
+    );
+
     tokio::spawn(async move {
         let child_conn = child_display
             .as_file()
@@ -325,7 +360,7 @@ async fn main() -> Result<()> {
         let parent_conn = UnixStream::connect(&parent_display)
             .await
             .expect("failed to connect to Wayland display");
-        tokio::spawn(handle_client(child_conn, parent_conn));
+        tokio::spawn(handle_client(drm_handle, child_conn, parent_conn));
     });
 
     let mut args = std::env::args();
