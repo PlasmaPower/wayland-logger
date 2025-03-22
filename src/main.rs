@@ -8,10 +8,15 @@ use eyre::{bail, ensure, Context, Result};
 use fnv::FnvHashMap;
 use log::{info, trace, warn};
 use socket::UnixStreamPlus;
-use std::{os::fd::OwnedFd, path::PathBuf, sync::Arc};
+use std::{
+    os::fd::{AsFd, OwnedFd},
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 use tokio::{
     net::{UnixListener, UnixStream},
     select,
+    time::Duration,
 };
 
 #[derive(Debug, Clone)]
@@ -24,6 +29,7 @@ enum Object {
     Compositor,
     LinuxDrmSyncobjManager,
     LinuxDmabuf,
+    SecurityContextManager,
 
     // Instances
     Surface {
@@ -65,29 +71,35 @@ fn parse_u32(data: &mut &[u8]) -> Result<u32> {
 
 fn parse_string(data: &mut &[u8]) -> Result<String> {
     let len = parse_u32(data).wrap_err("error parsing string length")? as usize;
-    ensure!(data.len() >= len, "data is too small for string data");
+    let len_padded = len.next_multiple_of(32 / 8);
+    ensure!(
+        data.len() >= len_padded,
+        "data is too small for string data",
+    );
     let mut s = String::from_utf8(data[..len].to_vec()).wrap_err("string is not valid UTF-8")?;
-    *data = &data[len..];
     if s.ends_with('\0') {
         s.pop();
     } else {
         warn!("String is not null terminated");
     }
+    *data = &data[len_padded..];
     Ok(s)
 }
 
 impl ConnectionState {
-    fn handle_client_message(
+    async fn handle_client_message(
         &mut self,
         message: WaylandMessage<'_>,
-        remaining_fds: &mut &[Arc<OwnedFd>],
+        fds: &mut [Arc<OwnedFd>],
+        fd_idx: &mut usize,
     ) -> Result<()> {
+        let obj = self.objects.get_mut(&message.header.object_id);
         trace!(
-            "Request object {} opcode {}",
+            "Request object {} ({:?}) opcode {}",
             message.header.object_id,
+            obj,
             message.header.opcode,
         );
-        let obj = self.objects.get_mut(&message.header.object_id);
         let mut data = message.arguments;
         match (obj, message.header.opcode) {
             (Some(Object::Display), 1) => {
@@ -105,6 +117,7 @@ impl ConnectionState {
                     "wl_compositor" => Some(Object::Compositor),
                     "wp_linux_drm_syncobj_manager_v1" => Some(Object::LinuxDrmSyncobjManager),
                     "zwp_linux_dmabuf_v1" => Some(Object::LinuxDmabuf),
+                    "wp_security_context_manager_v1" => Some(Object::SecurityContextManager),
                     _ => None,
                 };
                 if let Some(known_iface) = known_iface {
@@ -136,10 +149,10 @@ impl ConnectionState {
             (Some(Object::LinuxDrmSyncobjManager), 2) => {
                 // import_timeline
                 let new_id = parse_u32(&mut data)?;
-                let Some(fd) = remaining_fds.first().cloned() else {
-                    bail!("no fd supplied for wp_linux_drm_syncobj_manager_v1::import_timeline",);
+                let Some(fd) = fds.get(*fd_idx).cloned() else {
+                    bail!("no fd supplied for wp_linux_drm_syncobj_manager_v1::import_timeline");
                 };
-                *remaining_fds = &remaining_fds[1..];
+                *fd_idx += 1;
                 self.objects
                     .insert(new_id, Object::LinuxDrmSyncobjTimeline { fd });
             }
@@ -188,6 +201,9 @@ impl ConnectionState {
                 let acquire_point = acquire_point.take();
                 let release_point = release_point.take();
                 info!("Buffer commit with acquire point {acquire_point:?} and release point {release_point:?}");
+                if acquire_point.is_none() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
                 if let Some(acquire_point) = acquire_point {
                     let drm_handle = self.drm_handle.clone();
                     tokio::spawn(async move {
@@ -222,20 +238,43 @@ impl ConnectionState {
             }
             (Some(Object::LinuxBufferParams), 1) => {
                 // add
-                *remaining_fds = &remaining_fds[1..];
+                *fd_idx += 1;
+            }
+            (Some(Object::SecurityContextManager), 1) => {
+                // create_listener
+                info!("Security context manager creating child listener");
+                let Some(fd) = fds.get(*fd_idx) else {
+                    bail!("no fd supplied for wp_security_context_manager_v1::create_listener");
+                };
+                let std_child_listener: std::os::unix::net::UnixListener = fd.try_clone()?.into();
+                std_child_listener.set_nonblocking(true)?;
+                let child_listener = UnixListener::from_std(std_child_listener)?;
+                let proxied_listener = tempfile::Builder::new()
+                    .prefix("wayland-logger-security-child")
+                    .make(|path| UnixListener::bind(path))
+                    .wrap_err("failed to create new unix socket")?;
+                fds[*fd_idx] = Arc::new(proxied_listener.as_fd().try_clone_to_owned()?);
+                accept_and_proxy(
+                    proxied_listener,
+                    child_listener,
+                    |c| &c,
+                    self.drm_handle.clone(),
+                );
+                *fd_idx += 2;
             }
             _ => {}
         }
         Ok(())
     }
 
-    fn handle_parent_message(&mut self, message: WaylandMessage<'_>) -> Result<()> {
+    async fn handle_parent_message(&mut self, message: WaylandMessage<'_>) -> Result<()> {
+        let obj = self.objects.get_mut(&message.header.object_id);
         trace!(
-            "Event object {} opcode {}",
+            "Event object {} ({:?}) opcode {}",
             message.header.object_id,
+            obj,
             message.header.opcode,
         );
-        let obj = self.objects.get_mut(&message.header.object_id);
         let mut data = message.arguments;
         match (obj, message.header.opcode) {
             (Some(Object::Display), 1) => {
@@ -266,15 +305,15 @@ async fn handle_client_impl(
     loop {
         select! {
             res = client_conn.receive_message(&mut client_message_buf) => {
-                let fds = res?;
+                let mut fds = res?;
                 let mut remaining_messages = client_message_buf.as_slice();
-                let mut remaining_fds = fds.as_slice();
+                let mut fd_idx = 0;
                 while !remaining_messages.is_empty() {
                     let message = WaylandMessage::try_from(remaining_messages)?;
                     remaining_messages = &remaining_messages[message.header.message_length.into()..];
-                    state.handle_client_message(message, &mut remaining_fds).wrap_err("failed to handle client message")?;
+                    state.handle_client_message(message, &mut fds, &mut fd_idx).await.wrap_err("failed to handle client message")?;
                 }
-                if !remaining_fds.is_empty() {
+                if fds.len() != fd_idx {
                     warn!("Not all file descriptors accounted for");
                 }
                 parent_conn.send(&client_message_buf, &fds).await?;
@@ -285,7 +324,7 @@ async fn handle_client_impl(
                 while !remaining_messages.is_empty() {
                     let message = WaylandMessage::try_from(remaining_messages)?;
                     remaining_messages = &remaining_messages[message.header.message_length.into()..];
-                    state.handle_parent_message(message).wrap_err("failed to handle parent message")?;
+                    state.handle_parent_message(message).await.wrap_err("failed to handle parent message")?;
                 }
                 client_conn.send(&parent_message_buf, &fds).await?;
             }
@@ -318,6 +357,27 @@ async fn handle_client(
             }
         }
     }
+}
+
+fn accept_and_proxy<C: Send + Sync + 'static>(
+    parent_display: impl AsRef<Path> + Send + Sync + 'static,
+    child_display: C,
+    get_child_display: fn(&C) -> &UnixListener,
+    drm_handle: Arc<DrmHandle>,
+) {
+    tokio::spawn(async move {
+        loop {
+            let child_conn = get_child_display(&child_display)
+                .accept()
+                .await
+                .expect("failed to accept incoming Wayland connection")
+                .0;
+            let parent_conn = UnixStream::connect(parent_display.as_ref())
+                .await
+                .expect("failed to connect to Wayland display");
+            tokio::spawn(handle_client(drm_handle.clone(), child_conn, parent_conn));
+        }
+    });
 }
 
 #[tokio::main]
@@ -353,20 +413,7 @@ async fn main() -> Result<()> {
         DrmHandle::new(drm_path).wrap_err("failed to open DRM device (set with DRM_PATH env)")?,
     );
 
-    tokio::spawn(async move {
-        loop {
-            let child_conn = child_display
-                .as_file()
-                .accept()
-                .await
-                .expect("failed to accept incoming Wayland connection")
-                .0;
-            let parent_conn = UnixStream::connect(&parent_display)
-                .await
-                .expect("failed to connect to Wayland display");
-            tokio::spawn(handle_client(drm_handle.clone(), child_conn, parent_conn));
-        }
-    });
+    accept_and_proxy(parent_display, child_display, |f| f.as_file(), drm_handle);
 
     let mut args = std::env::args();
     args.next();
@@ -378,7 +425,7 @@ async fn main() -> Result<()> {
     let status = tokio::process::Command::new(command)
         .args(args)
         .env("WAYLAND_DISPLAY", child_display_path)
-        .env_remove("DISPLAY")
+        //.env_remove("DISPLAY")
         .env_remove("WAYLAND_SOCKET")
         .status()
         .await?;

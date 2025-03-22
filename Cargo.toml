@@ -11,4 +11,4 @@ fnv = "1.0.7"
 log = "0.4.26"
 nix = { version = "0.29.0", features = ["socket", "uio", "event"] }
 tempfile = "3.18.0"
-tokio = { version = "1.44.1", features = ["rt", "rt-multi-thread", "macros", "process", "net"] }
+tokio = { version = "1.44.1", features = ["rt", "rt-multi-thread", "macros", "process", "net", "time"] }

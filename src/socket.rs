@@ -36,7 +36,7 @@ impl UnixStreamPlus {
     }
 
     const MAX_FDS: usize = 28;
-    const MAX_MSG_LEN: usize = 4096;
+    const MAX_MSG_LEN: usize = 1024 * 1024;
 
     pub async fn receive_message(
         &mut self,
