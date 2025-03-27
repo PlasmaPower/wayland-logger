@@ -5,19 +5,37 @@ mod socket;
 use crate::message::WaylandMessage;
 use clap::Parser;
 use drm::{DrmHandle, TimelineAndPoint};
-use eyre::{bail, ensure, Context, Result};
+use eyre::{bail, ensure, eyre, Context, Result};
 use fnv::FnvHashMap;
 use log::{info, trace, warn};
+use memmap2::Mmap;
+use parking_lot::Mutex;
 use socket::UnixStreamPlus;
 use std::{
     os::fd::{AsFd, OwnedFd},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{atomic::AtomicUsize, Arc},
 };
 use tokio::{
     net::{UnixListener, UnixStream},
     select,
 };
+
+#[derive(Debug, Clone)]
+struct ShmBufferData {
+    mmap: Arc<Mutex<Mmap>>,
+    offset: u32,
+    width: u32,
+    height: u32,
+    stride: u32,
+    fmt: u32,
+}
+
+#[derive(Debug, Clone)]
+enum BufferData {
+    Shm(ShmBufferData),
+    Unknown,
+}
 
 #[derive(Debug, Clone)]
 enum Object {
@@ -30,13 +48,15 @@ enum Object {
     LinuxDrmSyncobjManager,
     LinuxDmabuf,
     SecurityContextManager,
+    Shm,
 
     // Instances
     Surface {
+        attached_buf_id: Option<u32>,
         acquire_point: Option<TimelineAndPoint>,
         release_point: Option<TimelineAndPoint>,
     },
-    Buffer,
+    Buffer(BufferData),
     LinuxDrmSyncobjTimeline {
         fd: Arc<OwnedFd>,
     },
@@ -44,6 +64,9 @@ enum Object {
         surface_id: u32,
     },
     LinuxBufferParams,
+    ShmPool {
+        mmap: Arc<Mutex<Mmap>>,
+    },
 }
 
 struct ConnectionState {
@@ -118,6 +141,7 @@ impl ConnectionState {
                     "wp_linux_drm_syncobj_manager_v1" => Some(Object::LinuxDrmSyncobjManager),
                     "zwp_linux_dmabuf_v1" => Some(Object::LinuxDmabuf),
                     "wp_security_context_manager_v1" => Some(Object::SecurityContextManager),
+                    "wl_shm" => Some(Object::Shm),
                     _ => None,
                 };
                 if let Some(known_iface) = known_iface {
@@ -130,6 +154,7 @@ impl ConnectionState {
                 self.objects.insert(
                     new_id,
                     Object::Surface {
+                        attached_buf_id: None,
                         acquire_point: None,
                         release_point: None,
                     },
@@ -140,6 +165,7 @@ impl ConnectionState {
                 let new_id = parse_u32(&mut data)?;
                 let surface_id = parse_u32(&mut data)?;
                 self.objects.entry(surface_id).or_insert(Object::Surface {
+                    attached_buf_id: None,
                     acquire_point: None,
                     release_point: None,
                 });
@@ -174,6 +200,7 @@ impl ConnectionState {
                 let Some(Object::Surface {
                     acquire_point,
                     release_point,
+                    ..
                 }) = self.objects.get_mut(&surface_id)
                 else {
                     bail!("missing surface with id {surface_id}");
@@ -184,20 +211,30 @@ impl ConnectionState {
                     *release_point = Some(point);
                 }
             }
-            (Some(Object::Surface { .. }), 1) => {
+            (
+                Some(Object::Surface {
+                    attached_buf_id, ..
+                }),
+                1,
+            ) => {
                 // attach
                 let buf_id = parse_u32(&mut data)?;
-                self.objects.entry(buf_id).or_insert(Object::Buffer);
+                *attached_buf_id = Some(buf_id);
+                self.objects
+                    .entry(buf_id)
+                    .or_insert(Object::Buffer(BufferData::Unknown));
                 info!("Buffer {} attach", buf_id);
             }
             (
                 Some(Object::Surface {
+                    attached_buf_id,
                     acquire_point,
                     release_point,
                 }),
                 6,
             ) => {
                 // commit
+                let attached_buf_id = attached_buf_id.take();
                 let acquire_point = acquire_point.take();
                 let release_point = release_point.take();
                 info!("Buffer commit with acquire point {acquire_point:?} and release point {release_point:?}");
@@ -234,8 +271,25 @@ impl ConnectionState {
                         }
                     });
                 }
+                if self.global_state.config.dump_shm_frames {
+                    if let Some(Object::Buffer(BufferData::Shm(buffer))) =
+                        attached_buf_id.and_then(|id| self.objects.get(&id))
+                    {
+                        if buffer.fmt == 0 {
+                            let filename = format!(
+                                "frame-{:04}.png",
+                                self.global_state
+                                    .shm_frame_idx
+                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+                            );
+                            dump_shm_frame(buffer, filename).await?;
+                        } else {
+                            warn!("Unsupported format {} for --dump-shm-frames", buffer.fmt);
+                        }
+                    }
+                }
             }
-            (Some(Object::Buffer), 0) => {
+            (Some(Object::Buffer(_)), 0) => {
                 // destroy
                 info!("Buffer {} destroyed", message.header.object_id);
             }
@@ -270,6 +324,51 @@ impl ConnectionState {
                 );
                 *fd_idx += 2;
             }
+            (Some(Object::Shm), 0) => {
+                // create_pool
+                let Some(fd) = fds.get(*fd_idx) else {
+                    bail!("no fd supplied for wl_shm::create_pool");
+                };
+                let new_id = parse_u32(&mut data)?;
+                let size = parse_u32(&mut data)?;
+                let mmap = unsafe { memmap2::MmapOptions::new().len(size as usize).map(fd)? };
+                self.objects.insert(
+                    new_id,
+                    Object::ShmPool {
+                        mmap: Arc::new(Mutex::new(mmap)),
+                    },
+                );
+                *fd_idx += 1;
+            }
+            (Some(Object::ShmPool { mmap }), 0) => {
+                // create_buffer
+                let mmap = mmap.clone();
+                let new_id = parse_u32(&mut data)?;
+                let offset = parse_u32(&mut data)?;
+                let width = parse_u32(&mut data)?;
+                let height = parse_u32(&mut data)?;
+                let stride = parse_u32(&mut data)?;
+                let fmt = parse_u32(&mut data)?;
+                self.objects.insert(
+                    new_id,
+                    Object::Buffer(BufferData::Shm(ShmBufferData {
+                        mmap,
+                        offset,
+                        width,
+                        height,
+                        stride,
+                        fmt,
+                    })),
+                );
+            }
+            (Some(Object::ShmPool { mmap }), 2) => {
+                // resize
+                let size = parse_u32(&mut data)?;
+                unsafe {
+                    mmap.lock()
+                        .remap(size as usize, memmap2::RemapOptions::new().may_move(true))?;
+                }
+            }
             _ => {}
         }
         Ok(())
@@ -290,7 +389,7 @@ impl ConnectionState {
                 let id = parse_u32(&mut data)?;
                 self.objects.remove(&id);
             }
-            (Some(Object::Buffer), 0) => {
+            (Some(Object::Buffer(_)), 0) => {
                 // release
                 info!("Buffer {} released", message.header.object_id);
             }
@@ -298,6 +397,26 @@ impl ConnectionState {
         }
         Ok(())
     }
+}
+
+async fn dump_shm_frame(buffer: &ShmBufferData, out: String) -> Result<()> {
+    let buffer_data = buffer.mmap.lock();
+    let mut rgba_data = Vec::with_capacity(buffer.width as usize * buffer.height as usize * 4);
+    for row in 0..buffer.height {
+        for col in 0..buffer.width {
+            let base = (buffer.offset + row * buffer.stride + col * 4) as usize;
+            rgba_data.push(buffer_data[base + 2]); // r
+            rgba_data.push(buffer_data[base + 1]); // g
+            rgba_data.push(buffer_data[base + 0]); // b
+            rgba_data.push(buffer_data[base + 3]); // a
+        }
+    }
+    let image_data =
+        image::ImageBuffer::<image::Rgba<u8>, _>::from_raw(buffer.width, buffer.height, rgba_data)
+            .ok_or_else(|| eyre!("failed to create image buffer"))?;
+    image_data.save(out)?;
+
+    Ok(())
 }
 
 async fn handle_client_impl(
@@ -394,6 +513,8 @@ struct Config {
     commit_delay: humantime::Duration,
     #[arg(long, default_value = "/dev/dri/card0")]
     drm_path: PathBuf,
+    #[arg(long)]
+    dump_shm_frames: bool,
     #[arg()]
     command: Vec<String>,
 }
@@ -401,6 +522,7 @@ struct Config {
 struct GlobalState {
     config: Config,
     drm_handle: DrmHandle,
+    shm_frame_idx: AtomicUsize,
 }
 
 #[tokio::main]
@@ -435,7 +557,11 @@ async fn main() -> Result<()> {
 
     let drm_handle = DrmHandle::new(&config.drm_path)
         .wrap_err("failed to open DRM device (set with cli opt)")?;
-    let global_state = Arc::new(GlobalState { config, drm_handle });
+    let global_state = Arc::new(GlobalState {
+        config,
+        drm_handle,
+        shm_frame_idx: Default::default(),
+    });
 
     accept_and_proxy(global_state.clone(), parent_display, child_display, |f| {
         f.as_file()
