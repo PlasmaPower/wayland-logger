@@ -42,7 +42,13 @@ impl UnixStreamPlus {
         &mut self,
         mut message_out: &mut Vec<u8>,
     ) -> Result<Vec<Arc<OwnedFd>>> {
-        message_out.resize(Self::MAX_MSG_LEN, 0);
+        // Use uninitialized memory for message_out (technically unsound)
+        if message_out.len() < Self::MAX_MSG_LEN {
+            message_out.reserve(Self::MAX_MSG_LEN - message_out.len());
+            unsafe {
+                message_out.set_len(Self::MAX_MSG_LEN);
+            }
+        }
         let iov = &mut [IoSliceMut::new(&mut message_out)];
         let mut cmsg_buffer = cmsg_space!([RawFd; Self::MAX_FDS]);
         let (msg_len, fds_out) = self
