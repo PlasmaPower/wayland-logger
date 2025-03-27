@@ -7,11 +7,13 @@ use clap::Parser;
 use drm::{DrmHandle, TimelineAndPoint};
 use eyre::{bail, ensure, eyre, Context, Result};
 use fnv::FnvHashMap;
+use image::{ImageBuffer, Rgba};
 use log::{info, trace, warn};
 use memmap2::Mmap;
 use parking_lot::Mutex;
 use socket::UnixStreamPlus;
 use std::{
+    ops::DerefMut,
     os::fd::{AsFd, OwnedFd},
     path::{Path, PathBuf},
     sync::{atomic::AtomicUsize, Arc},
@@ -37,6 +39,25 @@ enum BufferData {
     Unknown,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Rect {
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+}
+
+impl Rect {
+    #[must_use]
+    fn scale(mut self, scale: u32) -> Rect {
+        self.x *= scale;
+        self.y *= scale;
+        self.w *= scale;
+        self.h *= scale;
+        self
+    }
+}
+
 #[derive(Debug, Clone)]
 enum Object {
     // Core
@@ -53,6 +74,9 @@ enum Object {
     // Instances
     Surface {
         attached_buf_id: Option<u32>,
+        buffer_scale: u32,
+        damage: Vec<Rect>,
+        buffer_damage: Vec<Rect>,
         acquire_point: Option<TimelineAndPoint>,
         release_point: Option<TimelineAndPoint>,
     },
@@ -155,6 +179,9 @@ impl ConnectionState {
                     new_id,
                     Object::Surface {
                         attached_buf_id: None,
+                        buffer_scale: 1,
+                        damage: Vec::new(),
+                        buffer_damage: Vec::new(),
                         acquire_point: None,
                         release_point: None,
                     },
@@ -166,6 +193,9 @@ impl ConnectionState {
                 let surface_id = parse_u32(&mut data)?;
                 self.objects.entry(surface_id).or_insert(Object::Surface {
                     attached_buf_id: None,
+                    buffer_scale: 1,
+                    damage: Vec::new(),
+                    buffer_damage: Vec::new(),
                     acquire_point: None,
                     release_point: None,
                 });
@@ -225,9 +255,34 @@ impl ConnectionState {
                     .or_insert(Object::Buffer(BufferData::Unknown));
                 info!("Buffer {} attach", buf_id);
             }
+            (Some(Object::Surface { buffer_scale, .. }), 8) => {
+                // set_buffer_scale
+                *buffer_scale = parse_u32(&mut data)?;
+            }
+            (Some(Object::Surface { damage, .. }), 2) => {
+                // damage
+                damage.push(Rect {
+                    x: parse_u32(&mut data)?,
+                    y: parse_u32(&mut data)?,
+                    w: parse_u32(&mut data)?,
+                    h: parse_u32(&mut data)?,
+                });
+            }
+            (Some(Object::Surface { buffer_damage, .. }), 9) => {
+                // damage_buffer
+                buffer_damage.push(Rect {
+                    x: parse_u32(&mut data)?,
+                    y: parse_u32(&mut data)?,
+                    w: parse_u32(&mut data)?,
+                    h: parse_u32(&mut data)?,
+                });
+            }
             (
                 Some(Object::Surface {
                     attached_buf_id,
+                    buffer_scale,
+                    damage,
+                    buffer_damage,
                     acquire_point,
                     release_point,
                 }),
@@ -237,6 +292,9 @@ impl ConnectionState {
                 let attached_buf_id = attached_buf_id.take();
                 let acquire_point = acquire_point.take();
                 let release_point = release_point.take();
+                let buffer_scale = *buffer_scale;
+                let damage = std::mem::replace(damage, Vec::new());
+                let mut buffer_damage = std::mem::replace(buffer_damage, Vec::new());
                 info!("Buffer commit with acquire point {acquire_point:?} and release point {release_point:?}");
                 if acquire_point.is_none() {
                     tokio::time::sleep(self.global_state.config.commit_delay.into()).await;
@@ -282,7 +340,9 @@ impl ConnectionState {
                                     .shm_frame_idx
                                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
                             );
-                            dump_shm_frame(buffer, filename).await?;
+                            buffer_damage
+                                .extend(damage.iter().cloned().map(|d| d.scale(buffer_scale)));
+                            dump_shm_frame(buffer, &buffer_damage, filename).await?;
                         } else {
                             warn!("Unsupported format {} for --dump-shm-frames", buffer.fmt);
                         }
@@ -399,7 +459,40 @@ impl ConnectionState {
     }
 }
 
-async fn dump_shm_frame(buffer: &ShmBufferData, out: String) -> Result<()> {
+fn draw_damage<C: DerefMut<Target = [u8]>>(
+    image: &mut ImageBuffer<Rgba<u8>, C>,
+    rect: Rect,
+    pixel: Rgba<u8>,
+) {
+    use std::cmp::min;
+
+    if image.width() == 0 || image.height() == 0 || rect.w == 0 || rect.h == 0 {
+        return;
+    }
+
+    let x1 = min(rect.x, image.width() - 1).saturating_sub(1);
+    let y1 = min(rect.y, image.height() - 1).saturating_sub(1);
+    let x2 = min(rect.x + rect.w + 1, image.width() - 1);
+    let y2 = min(rect.y + rect.h + 1, image.height() - 1);
+    for x in x1..=x2 {
+        image.put_pixel(x, y1, pixel);
+        image.put_pixel(x, y2, pixel);
+    }
+    for y in y1..=y2 {
+        image.put_pixel(x1, y, pixel);
+        image.put_pixel(x2, y, pixel);
+    }
+    for x in x1..=x2 {
+        for y in y1..=y2 {
+            let p = image.get_pixel_mut(x, y);
+            // double alpha
+            p[3] *= 2;
+            p[3] += 1;
+        }
+    }
+}
+
+async fn dump_shm_frame(buffer: &ShmBufferData, buffer_damage: &[Rect], out: String) -> Result<()> {
     let buffer_data = buffer.mmap.lock();
     let mut rgba_data = Vec::with_capacity(buffer.width as usize * buffer.height as usize * 4);
     for row in 0..buffer.height {
@@ -408,12 +501,15 @@ async fn dump_shm_frame(buffer: &ShmBufferData, out: String) -> Result<()> {
             rgba_data.push(buffer_data[base + 2]); // r
             rgba_data.push(buffer_data[base + 1]); // g
             rgba_data.push(buffer_data[base + 0]); // b
-            rgba_data.push(buffer_data[base + 3]); // a
+            rgba_data.push(buffer_data[base + 3] / 2); // a (halved)
         }
     }
-    let image_data =
-        image::ImageBuffer::<image::Rgba<u8>, _>::from_raw(buffer.width, buffer.height, rgba_data)
+    let mut image_data =
+        ImageBuffer::<Rgba<u8>, _>::from_raw(buffer.width, buffer.height, rgba_data)
             .ok_or_else(|| eyre!("failed to create image buffer"))?;
+    for damage in buffer_damage {
+        draw_damage(&mut image_data, *damage, Rgba([255, 0, 0, 255]));
+    }
     image_data.save(out)?;
 
     Ok(())
