@@ -3,7 +3,7 @@ use eyre::Result;
 use nix::sys::eventfd::{EfdFlags, EventFd};
 use std::{
     fs::{File, OpenOptions},
-    os::fd::{AsFd, BorrowedFd, OwnedFd},
+    os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd},
     path::Path,
     sync::Arc,
 };
@@ -43,3 +43,28 @@ impl AsFd for DrmHandle {
 impl Device for DrmHandle {}
 
 impl ControlDevice for DrmHandle {}
+
+#[repr(C)]
+struct DmaBufExportSyncFile {
+    flags: u32,
+    fd: i32,
+}
+
+const DMA_BUF_SYNC_READ: u32 = 1 << 0;
+
+nix::ioctl_readwrite!(export_sync_file_ioctl, b'b', 2, DmaBufExportSyncFile);
+
+pub fn dma_buf_export_wait_sync_file(dma_buf: &impl AsRawFd) -> Result<Option<Arc<OwnedFd>>> {
+    unsafe {
+        let mut params = DmaBufExportSyncFile {
+            flags: DMA_BUF_SYNC_READ,
+            fd: -1,
+        };
+        export_sync_file_ioctl(dma_buf.as_raw_fd(), &mut params)?;
+        if params.fd >= 0 {
+            Ok(Some(Arc::new(OwnedFd::from_raw_fd(params.fd))))
+        } else {
+            Ok(None)
+        }
+    }
+}

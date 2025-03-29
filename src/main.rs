@@ -4,7 +4,7 @@ mod socket;
 
 use crate::message::WaylandMessage;
 use clap::Parser;
-use drm::{DrmHandle, TimelineAndPoint};
+use drm::{dma_buf_export_wait_sync_file, DrmHandle, TimelineAndPoint};
 use eyre::{bail, ensure, eyre, Context, Result};
 use fnv::FnvHashMap;
 use image::{ImageBuffer, Rgba};
@@ -34,8 +34,15 @@ struct ShmBufferData {
 }
 
 #[derive(Debug, Clone)]
+struct DmaBufferData {
+    fds: Vec<Arc<OwnedFd>>,
+    // TODO: other data
+}
+
+#[derive(Debug, Clone)]
 enum BufferData {
     Shm(ShmBufferData),
+    Dma(DmaBufferData),
     Unknown,
 }
 
@@ -87,7 +94,9 @@ enum Object {
     LinuxDrmSyncobjSurface {
         surface_id: u32,
     },
-    LinuxBufferParams,
+    LinuxBufferParams {
+        fds: Vec<Arc<OwnedFd>>,
+    },
     ShmPool {
         mmap: Arc<Mutex<Mmap>>,
     },
@@ -295,8 +304,16 @@ impl ConnectionState {
                 let buffer_scale = *buffer_scale;
                 let damage = std::mem::replace(damage, Vec::new());
                 let mut buffer_damage = std::mem::replace(buffer_damage, Vec::new());
+                let buffer = attached_buf_id.and_then(|id| self.objects.get(&id));
                 info!("Buffer commit with acquire point {acquire_point:?} and release point {release_point:?}");
                 if acquire_point.is_none() {
+                    if let Some(Object::Buffer(BufferData::Dma(data))) = buffer {
+                        for fd in &data.fds {
+                            if matches!(dma_buf_export_wait_sync_file(fd), Ok(Some(_))) {
+                                info!("Buffer has unused sync file!");
+                            }
+                        }
+                    }
                     tokio::time::sleep(self.global_state.config.commit_delay.into()).await;
                 }
                 if let Some(acquire_point) = acquire_point {
@@ -330,9 +347,7 @@ impl ConnectionState {
                     });
                 }
                 if self.global_state.config.dump_shm_frames {
-                    if let Some(Object::Buffer(BufferData::Shm(buffer))) =
-                        attached_buf_id.and_then(|id| self.objects.get(&id))
-                    {
+                    if let Some(Object::Buffer(BufferData::Shm(buffer))) = buffer {
                         if buffer.fmt == 0 {
                             let filename = format!(
                                 "frame-{:04}.png",
@@ -356,11 +371,25 @@ impl ConnectionState {
             (Some(Object::LinuxDmabuf), 1) => {
                 // create_params
                 let new_id = parse_u32(&mut data)?;
-                self.objects.insert(new_id, Object::LinuxBufferParams);
+                self.objects
+                    .insert(new_id, Object::LinuxBufferParams { fds: Vec::new() });
             }
-            (Some(Object::LinuxBufferParams), 1) => {
+            (Some(Object::LinuxBufferParams { fds: params_fds }), 1) => {
                 // add
+                let Some(fd) = fds.get(*fd_idx) else {
+                    bail!("no fd supplied for zwp_linux_buffer_params_v1::add");
+                };
+                params_fds.push(fd.clone());
                 *fd_idx += 1;
+            }
+            (Some(Object::LinuxBufferParams { fds: params_fds }), 3) => {
+                // create_immed
+                let new_id = parse_u32(&mut data)?;
+                let params_fds = params_fds.clone();
+                self.objects.insert(
+                    new_id,
+                    Object::Buffer(BufferData::Dma(DmaBufferData { fds: params_fds })),
+                );
             }
             (Some(Object::SecurityContextManager), 1) => {
                 // create_listener
@@ -452,6 +481,15 @@ impl ConnectionState {
             (Some(Object::Buffer(_)), 0) => {
                 // release
                 info!("Buffer {} released", message.header.object_id);
+            }
+            (Some(Object::LinuxBufferParams { fds: params_fds }), 0) => {
+                // created
+                let new_id = parse_u32(&mut data)?;
+                let params_fds = params_fds.clone();
+                self.objects.insert(
+                    new_id,
+                    Object::Buffer(BufferData::Dma(DmaBufferData { fds: params_fds })),
+                );
             }
             _ => {}
         }
