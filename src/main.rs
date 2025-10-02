@@ -524,8 +524,8 @@ fn draw_damage<C: DerefMut<Target = [u8]>>(
         for y in y1..=y2 {
             let p = image.get_pixel_mut(x, y);
             // double alpha
-            p[3] *= 2;
-            p[3] += 1;
+            p[3] = p[3].saturating_mul(2);
+            p[3] = p[3].saturating_add(1);
         }
     }
 }
