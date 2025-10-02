@@ -35,7 +35,7 @@ impl DrmHandle {
 }
 
 impl AsFd for DrmHandle {
-    fn as_fd(&self) -> BorrowedFd {
+    fn as_fd(&self) -> BorrowedFd<'_> {
         self.0.as_fd()
     }
 }
